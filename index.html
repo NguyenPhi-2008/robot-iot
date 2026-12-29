@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Điều khiển xe bằng giọng nói</title>
+<style>
+:root{color-scheme:light;--bg:#eef2f3;--fg:#14262e;--card:#fff;--line:#b9c7cc;--go:#0b6e75;--stop:#c62828}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1c22;--fg:#e8f0f2;--card:#1a2d35;--line:#3d5660}}
+body{margin:0 auto;max-width:420px;padding:16px;background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,sans-serif;text-align:center}
+h1{font-size:1.3rem}
+button{font:inherit;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg)}
+#mic{width:160px;height:160px;border-radius:50%;border:0;background:var(--go);color:#fff;font-weight:700}
+#mic.on{outline:8px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+#stop{background:var(--stop);color:#fff;border:0;font-weight:700}
+#view{width:100%;border-radius:10px;margin-bottom:8px}
+</style>
+</head>
+<body>
+<h1>Xe robot nghe lệnh</h1>
+<p id="net">Đang kết nối…</p>
+<img id="view" alt="Hình từ camera của xe" hidden>
+<p><button id="camBtn">Bật camera</button></p>
+<button id="mic">Bấm để nói</button>
+<p id="heard">Thử nói: “đi thẳng 3 giây”</p>
+<div class="grid">
+  <span></span><button data-say="tiến 1 giây">Tiến</button><span></span>
+  <button data-say="trái">Trái</button><button id="stop" data-say="dừng">Dừng</button><button data-say="phải">Phải</button>
+  <button data-say="kẹp">Kẹp</button><button data-say="lùi 1 giây">Lùi</button><button data-say="thả">Thả</button>
+</div>
+<div class="grid"><button data-say="bật đèn">Bật đèn</button><span></span><button data-say="tắt đèn">Tắt đèn</button></div>
+<p id="stat">Chưa nhận được trạng thái từ xe</p>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const TOPIC = 'ute-nhom1/xe-8x3k';   // phải giống trong esp32cam.ino
+const $ = id => document.getElementById(id);
+const client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt');
+client.on('connect', () => { $('net').textContent = 'Đã kết nối broker'; client.subscribe([TOPIC + '/status', TOPIC + '/cam']); });
+client.on('close', () => $('net').textContent = 'Mất kết nối, đang thử lại…');
+let camOn = false, url;
+client.on('message', (t, m) => {
+  if (t.endsWith('/cam')) {
+    if (!camOn) return;
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(new Blob([m], { type: 'image/jpeg' }));
+    $('view').src = url; $('view').hidden = false;
+    return;
+  }
+  const s = m.toString();
+  if (!s.startsWith('STAT:')) return;
+  const [mode, dist, grip] = s.slice(5).split(',');
+  $('stat').textContent = `Chế độ ${mode}, vật cản ${dist} cm, càng ${grip === 'closed' ? 'đóng' : 'mở'}`;
+});
+$('camBtn').onclick = () => {
+  if (!client.connected) return;
+  camOn = !camOn;
+  client.publish(TOPIC + '/control', camOn ? 'CAM:ON' : 'CAM:OFF');
+  $('camBtn').textContent = camOn ? 'Tắt camera' : 'Bật camera';
+  if (!camOn) $('view').hidden = true;
+};
+
+const NUM = {một:1,mốt:1,hai:2,ba:3,bốn:4,tư:4,năm:5,lăm:5,sáu:6,bảy:7,bẩy:7,tám:8,chín:9,mười:10};
+function parse(text) {
+  const s = text.normalize('NFC').toLowerCase().replace(/(\d),(\d)/g, '$1.$2').replace(/(\d)s\b/g, '$1 giây');
+  const w = s.split(/[^\p{L}\d.]+/u).map(x => x.replace(/\.$/, ''));
+  const has = (...k) => k.some(x => w.includes(x));
+  if (has('dừng','đứng','stop','ngừng')) return 'MODE:MAN';
+  if (has('đèn')) return has('tắt') ? 'LIGHT:OFF' : 'LIGHT:ON';
+  if (s.includes('tự động') || has('né')) return 'MODE:AUTO';
+  if (s.includes('thủ công')) return 'MODE:MAN';
+  if (has('kẹp','gắp')) return 'GRIP:CLOSE';
+  if (has('thả','nhả','mở')) return 'GRIP:OPEN';
+  const dir = has('lùi','lui') ? 'B' : has('trái') ? 'L' : has('phải') ? 'R' : has('tiến','thẳng','tới') ? 'F' : null;
+  if (!dir) return null;
+  let sec = dir === 'L' || dir === 'R' ? 0.5 : 2;
+  const i = w.indexOf('giây');
+  if (i > 0) {
+    const n = NUM[w[i-1]] ?? parseFloat(w[i-1]);
+    if (n > 0) sec = n + (w[i+1] === 'rưỡi' ? 0.5 : 0);
+  }
+  return `MOVE:${dir}:${Math.round(Math.min(sec, 10) * 1000)}`;
+}
+
+let timers = [];
+function run(text) {
+  const cmd = parse(text);
+  if (!client.connected) { $('heard').textContent = 'Chưa có kết nối, lệnh chưa được gửi'; return; }
+  $('heard').textContent = `“${text}” → ${cmd || 'không hiểu, hãy nói lại'}`;
+  if (!cmd) return;
+  timers.forEach(clearTimeout);
+  const send = () => client.publish(TOPIC + '/control', cmd);
+  send();
+  // gửi lại lệnh dừng vì UNO có thể bỏ lỡ khi đang quét né vật
+  timers = cmd === 'MODE:MAN' ? [800, 1600].map(t => setTimeout(send, t)) : [];
+}
+document.querySelectorAll('[data-say]').forEach(b => b.onclick = () => run(b.dataset.say));
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!SR) { $('mic').disabled = true; $('heard').textContent = 'Trình duyệt không nhận giọng nói. Hãy dùng Chrome trên Android.'; }
+else {
+  const rec = new SR();
+  rec.lang = 'vi-VN'; rec.interimResults = true;
+  let stopped = false;
+  $('mic').onclick = () => { try { rec.start(); stopped = false; $('mic').classList.add('on'); $('mic').textContent = 'Đang nghe…'; } catch (e) {} };
+  rec.onresult = e => {
+    const r = e.results[e.results.length - 1], t = r[0].transcript;
+    if (stopped) return;
+    if (parse(t) === 'MODE:MAN') { stopped = true; run(t); }   // dừng ngay, không chờ hết câu
+    else if (r.isFinal) run(t);
+  };
+  rec.onerror = e => $('heard').textContent = 'Lỗi micro: ' + e.error;
+  rec.onend = () => { $('mic').classList.remove('on'); $('mic').textContent = 'Bấm để nói'; };
+}
+</script>
+</body>
+</html>
